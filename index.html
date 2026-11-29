@@ -484,6 +484,8 @@ html{-webkit-text-size-adjust:100%}body{overscroll-behavior:none}
 @media(max-width:700px){
   :root{--sab:env(safe-area-inset-bottom,0px);--navh:calc(54px + var(--sab))}
   html.gap{--sab:0px}
+  /* если окно всё же осталось короче экрана, нижняя панель продолжается вниз, а не обрывается чёрной полосой */
+  html.gap #nav::after{content:"";position:absolute;left:0;right:0;top:100%;height:140px;background:var(--side);pointer-events:none}
   html,body{height:var(--H,100%)}
   #app{height:var(--H,100%)}
   #nav{height:var(--navh);padding:6px 4px var(--sab);align-items:flex-start}
@@ -1952,7 +1954,6 @@ const I18N = { en: {
   ' (недоступна)': ' (unavailable)',
   'Убрать «{v}»{v2}': 'Remove “{v}”{v2}',
   'Перестать следить за всеми': 'Stop Watching All',
-  'Диагностика: окно {innerHeight} · visual {v} · экран {scr}': 'Diagnostics: window {innerHeight} · visual {v} · screen {scr}',
   'Громкость: ': 'Volume: ',
   'Скорость: ': 'Speed: ',
   'Эффекты включены': 'Effects on',
@@ -2554,10 +2555,28 @@ const metaSet = (k, v) => db ? tx(['meta'], 'readwrite', x => x.objectStore('met
 function tx(stores, mode, fn) {
   return new Promise((res, rej) => {
     const t = db.transaction(stores, mode); const r = fn(t);
-    t.oncomplete = () => res(r && r.result); t.onerror = t.onabort = () => rej(t.error);
+    t.oncomplete = () => res(r && r.result); t.onerror = t.onabort = () => rej(t.error || new Error('transaction aborted'));
   });
 }
-const saveMeta = t => { const { coverUrl, tint, pal, _du, gone, ...rest } = t; return tx(['tracks'], 'readwrite', x => x.objectStore('tracks').put(rest)); };
+// Запись без полей, которые IndexedDB не умеет хранить (функции, DOM-узлы, промисы): остальное сохраняется как есть
+function cloneableRec(o) {
+  const out = {};
+  for (const k of Object.keys(o)) { try { structuredClone(o[k]); out[k] = o[k]; } catch (e) { logErr(e, 'saveMeta: field ' + k + ' is not storable'); } }
+  return out;
+}
+// Запись трека. Если не вышло с первого раза, чиним две известные причины и пробуем ещё раз:
+// (1) соединение с базой закрылось (iOS закрывает его в фоне, а другая копия плеера просила обновить схему) → открываем заново;
+// (2) в записи оказалось поле, которое нельзя сохранить (DataCloneError) → записываем без него.
+async function saveMeta(t) {
+  const { coverUrl, tint, pal, _du, gone, ...rest } = t;
+  const put = r => tx(['tracks'], 'readwrite', x => x.objectStore('tracks').put(r));
+  try { return await put(rest); }
+  catch (e) {
+    logErr(e, 'saveMeta');
+    if (!(e && e.name === 'DataCloneError')) { try { db = await openDB(); } catch (e2) { logErr(e2); } }
+    return put(cloneableRec(rest));
+  }
+}
 
 // ---------- очистка названий ----------
 const SITE_NAMES = 'sefon|zaycev|muzofond|mp3party|hotplayer|myzuka|muzmo|musify|prostopleer|vkmp3|mp3cc|zvooq|dydo|rusongs|mp3xl';
@@ -5191,6 +5210,7 @@ function renderPlaylists(c, main, anim) {
 }
 
 function render(anim) {
+  try { swCancel(); } catch (e) {}   // перерисовка списка не должна оставлять строку с незавершённым свайпом
   const main = $('#main'), st = main.scrollTop, c = $('#content');
   $('#q').placeholder = nav.view === 'cat' ? _t('Поиск в каталоге') : _t('Поиск');
   c.classList.remove('enter'); c.replaceChildren();
@@ -5268,7 +5288,7 @@ async function toggleFav(t) {
   paintFavs(); favFx(t);   // сердечко и счётчик меняются сразу, не дожидаясь записи в базу
   try { await saveMeta(t); }
   catch (e) {   // не записалось — возвращаем как было, а не показываем снятое сердечко, которое после перезапуска вернётся
-    logErr(e); if (t.fu === mine) { t.fav = was; t.fu = wasFu; paintFavs(); toast(_t('Не удалось сохранить')); }
+    logErr(e); if (t.fu === mine) { t.fav = was; t.fu = wasFu; paintFavs(); toast(_t('Не удалось сохранить') + (e && e.name ? ' (' + e.name + ')' : '')); }
   }
   paintFavs();
   if (nav.view === 'fav' && !nav.detail) { clearTimeout(toggleFav.rt); toggleFav.rt = setTimeout(() => render(false), 350); }   // одна перерисовка на серию нажатий
@@ -7014,6 +7034,16 @@ $('#addFolder').onclick = () => $('#dirIn').click();
 $('#fileIn').onchange = e => { importFiles([...e.target.files]); e.target.value = ''; };
 $('#dirIn').onchange = e => { importFiles([...e.target.files]); e.target.value = ''; };
 // ---------- размер окна на iPhone ----------
+let _healN = 0, _healT = 0;
+// iOS (приложение с домашнего экрана) иногда оставляет окну неверную высоту после сна, звонка, выбора файла или поворота:
+// окно короче экрана на ~60 pt, снизу чёрная полоса, пока приложение не перезапустят. Пробуем «встряхнуть» вёрстку:
+// переставляем viewport-метатег и сбрасываем прокрутку, после чего замеряем окно заново (до трёх попыток за раз).
+function healViewport() {
+  const m = document.querySelector('meta[name=viewport]'); if (!m) return;
+  const orig = 'width=device-width,initial-scale=1,viewport-fit=cover';
+  m.setAttribute('content', orig + ',maximum-scale=1.0001');
+  requestAnimationFrame(() => { m.setAttribute('content', orig); try { scrollTo(0, 0); } catch (e) {} setTimeout(fitViewport, 120); });
+}
 function fitViewport() {
   const de = document.documentElement, vv = window.visualViewport;
   const H = Math.round(Math.max(innerHeight, vv ? vv.height + vv.offsetTop : 0));
@@ -7021,10 +7051,15 @@ function fitViewport() {
   const scr = innerWidth > innerHeight ? screen.width : screen.height;
   const stand = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
   const gap = stand && innerWidth <= 700 && scr - H > 20 && scr - H < 110;
-  if (gap && !de.classList.contains('gap') && !window._gapSaid) { window._gapSaid = 1; toast(_t('Диагностика: окно {innerHeight} · visual {v} · экран {scr}', { innerHeight, v: vv ? Math.round(vv.height) : '—', scr }), 9000); }
   de.classList.toggle('gap', gap);
+  if (gap && _healN < 3) { _healN++; clearTimeout(_healT); _healT = setTimeout(healViewport, 150); }
+  else if (!gap) { _healN = 0; clearTimeout(_healT); }
 }
+// перемерить окно сразу и ещё пару раз: сразу после возврата в приложение размеры бывают неверными
+const refit = () => { _healN = 0; fitViewport(); setTimeout(fitViewport, 300); setTimeout(fitViewport, 1000); };
 fitViewport(); addEventListener('resize', fitViewport); addEventListener('orientationchange', () => setTimeout(fitViewport, 300));
+addEventListener('pageshow', refit); addEventListener('focus', refit);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refit(); });
 if (window.visualViewport) visualViewport.addEventListener('resize', fitViewport);
 addEventListener('contextmenu', e => { if (!e.target.closest('input,textarea,.ctx')) e.preventDefault(); });
 $('#newSm').onclick = () => editSmart(null);
@@ -8664,31 +8699,50 @@ $('#fSave').onclick = () => { const t = byId(curId); if (t && t.stream) audDownl
 
 // ===== свайпы по строкам: вправо — «играть следующей», влево — любимое (только телефон) =====
 let swT = 0;
+let swCur = null;   // строка, которую сейчас тянут: у неё есть метод cancel()
+// Если палец «потерялся» (второе касание, жест системы, перерисовка списка), панель «Любимое» раньше оставалась на строке навсегда.
+// Теперь любое окончание касания в любом месте, возврат в приложение и перерисовка списка сбрасывают незавершённый свайп.
+function swCancel() { if (swCur) swCur.cancel(); }
+['pointerup', 'pointercancel', 'touchend', 'touchcancel'].forEach(ev => addEventListener(ev, e => { if (swCur && !(swCur.id === e.pointerId && e.type.startsWith('pointer'))) swCur.cancel(); }, true));
+document.addEventListener('visibilitychange', swCancel); addEventListener('pagehide', swCancel); addEventListener('blur', swCancel);
 function swipeRow(r, t) {
   if (!matchMedia('(hover:none)').matches) return;
   let sx = 0, sy = 0, pid = null, lock = null, swa = null, kids = [], x = 0, went = false;
   const TH = 88;
-  r.addEventListener('pointerdown', e => { if (e.pointerType === 'mouse' || innerWidth > 700 || e.target.closest('button')) return; sx = e.clientX; sy = e.clientY; pid = e.pointerId; lock = null; went = false; });
+  const me = { id: null, cancel: () => finish(false, false) };
+  // finish: убирает панель и возвращает строку на место; commit — выполнить действие
+  function finish(commit, dir) {
+    if (swCur === me) swCur = null;
+    pid = null; me.id = null; const s = swa; lock = null; swa = null; if (!s) return;
+    swT = Date.now();
+    kids.forEach(c => { c.style.transition = 'transform .5s cubic-bezier(.3,1.4,.5,1)'; c.style.transform = ''; });
+    s.style.transition = 'width .5s cubic-bezier(.3,1.4,.5,1)'; s.style.width = '0px';
+    const ks = kids;
+    setTimeout(() => { s.remove(); r.style.overflow = ''; ks.forEach(c => { c.style.transition = ''; c.style.transform = ''; }); }, 520);
+    if (!commit) return;
+    if (dir) queueAdd([t], true);
+    else toggleFav(t).then(() => { if (!t.stream) toast(t.fav ? _t('Добавлено в любимое') : _t('Убрано из любимого'), 1300); });
+  }
+  r.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' || innerWidth > 700 || e.target.closest('button')) return;
+    if (swCur && swCur !== me) swCur.cancel();
+    if (pid !== null && pid !== e.pointerId) { finish(false, false); return; }   // второй палец: свайп отменяется
+    sx = e.clientX; sy = e.clientY; pid = e.pointerId; lock = null; went = false;
+  });
   r.addEventListener('pointermove', e => {
     if (pid !== e.pointerId) return; const dx = e.clientX - sx, dy = e.clientY - sy;
     if (!lock) { if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return; lock = Math.abs(dx) > Math.abs(dy) * 1.4 ? 'x' : 'y'; if (lock === 'y') { pid = null; return; }
       swa = h('div', 'swa'); const l = h('div', 'sl'), rr = h('div', 'sr'); l.append(icon('queue', true), h('span', null, _t('Следующей'))); rr.append(h('span', null, t.fav ? _t('Убрать') : _t('Любимое')), icon('heart', true)); swa.append(l, rr); r.append(swa);
-      kids = [...r.children].filter(c => c !== swa); r.style.overflow = 'hidden'; kids.forEach(c => { c.style.transition = 'none'; }); }
+      kids = [...r.children].filter(c => c !== swa); r.style.overflow = 'hidden'; kids.forEach(c => { c.style.transition = 'none'; });
+      me.id = pid; swCur = me; }
     x = Math.max(-170, Math.min(170, dx * .85)); const go = Math.abs(x) >= TH;
     swa.dataset.dir = x > 0 ? 'r' : 'l'; swa.style.width = Math.abs(x) + 'px'; swa.classList.toggle('go', go);
     if (go && !went && navigator.vibrate) navigator.vibrate(8); went = go;
     kids.forEach(c => { c.style.transform = `translateX(${x}px)`; });
   });
   const end = e => {
-    if (pid !== e.pointerId) return; pid = null; if (lock !== 'x' || !swa) return;
-    const commit = e.type === 'pointerup' && Math.abs(x) >= TH, dir = x > 0, s = swa; swT = Date.now();
-    kids.forEach(c => { c.style.transition = 'transform .5s cubic-bezier(.3,1.4,.5,1)'; c.style.transform = ''; });
-    s.style.transition = 'width .5s cubic-bezier(.3,1.4,.5,1)'; s.style.width = '0px';
-    setTimeout(() => { s.remove(); r.style.overflow = ''; kids.forEach(c => { c.style.transition = ''; }); }, 520);
-    swa = null; lock = null;
-    if (!commit) return;
-    if (dir) queueAdd([t], true);
-    else toggleFav(t).then(() => { if (!t.stream) toast(t.fav ? _t('Добавлено в любимое') : _t('Убрано из любимого'), 1300); });
+    if (pid !== e.pointerId) return; if (lock !== 'x' || !swa) { pid = null; return; }
+    finish(e.type === 'pointerup' && Math.abs(x) >= TH, x > 0);
   };
   r.addEventListener('pointerup', end); r.addEventListener('pointercancel', end);
 }
@@ -8881,7 +8935,7 @@ async function resumeLast() {
 })();
 })();
 </script>
-<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 17' };</script>
+<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 19' };</script>
 <script>if ('serviceWorker' in navigator && location.protocol.startsWith('http')) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));</script>
 </body>
 </html>

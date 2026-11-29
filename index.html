@@ -998,6 +998,31 @@ body:not(.playing) .fmesh i,#full:not(.open) .fmesh i{animation-play-state:pause
 }
 /* на телефоне фон-подсветка не дрейфует: экономим батарею */
 @media(max-width:700px){#amb i{animation:none}}
+/* ---------- облегчение для телефона: меньше размытий, анимаций и перерисовок ---------- */
+@media(max-width:700px){
+  /* плавная смена цвета трека (@property) заставляла пересчитывать стили всей страницы каждый кадр 1,2 секунды */
+  :root{transition:none!important}
+  /* большие размытия под панелями — самое дорогое для Safari; радиус меньше, saturate убран */
+  #side,#bar,#nav,#selbar,.ctx,.mcard,#fx,#toast,.padhint{backdrop-filter:blur(16px)!important;-webkit-backdrop-filter:blur(16px)!important}
+  #nav::after{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+  /* мелкие размытия на каждой карточке и строке — убраны совсем */
+  .ov,.modal,.cplay,.crank,.cdur,.ceq,.cact,.heyebrow,.chero .pill,.fclose.ib,.ftools .ib,#drop{backdrop-filter:none!important;-webkit-backdrop-filter:none!important}
+  #bar{box-shadow:inset 0 1px 0 rgba(255,255,255,.14),0 6px 18px rgba(0,0,0,.3)!important}
+  /* размытые обложки-фоны: меньше радиус и поле, без дрейфа; в закрытом плеере вообще не анимируются */
+  #amb i{filter:blur(36px) saturate(1.6) brightness(.9)!important;inset:-6%!important}
+  .fbg{filter:blur(40px) saturate(1.7) brightness(.8)!important;inset:-6%!important;animation:none!important}
+  .plglow{animation:none!important}
+  #full:not(.open) *{animation-play-state:paused!important}
+  /* появление карточек и блоков — короче и без лесенки */
+  .card{animation-duration:.2s!important;animation-delay:0s!important}
+  .enter>*{animation-duration:.2s!important;animation-delay:0s!important}
+  .chero,.csec,.cmsg{animation-duration:.25s!important;animation-delay:0s!important}
+  /* без задержки на нажатие и без подсветки «залипшего» наведения */
+  a,button,.row,.nav,.pill,.ib,.chip,.card,.ccard,.heart,.pp,.mitem{touch-action:manipulation}
+  /* строки вне экрана не раскладываются и не рисуются */
+  .row{content-visibility:auto;contain-intrinsic-size:auto 60px}
+  .row.lift,.row.sel,.row.drag-src{content-visibility:visible}
+}
 
 /* ---------- раздача по Wi‑Fi ---------- */
 .mcard.sy{width:min(460px,100%);max-height:90vh;overflow:auto;gap:18px;padding:22px;border-radius:26px;scrollbar-width:none}
@@ -3559,7 +3584,7 @@ function rowEl(t, ids) {
 }
 // Длинные списки (от 300 треков) рисуются «окном»: в DOM только видимые строки и запас по 12 сверху и снизу.
 // Остальное место занимают распорки, поэтому полоса прокрутки ведёт себя как у полного списка.
-const VIRT_MIN = 300, VIRT_OVER = 12;
+const VIRT_MIN = /iP(hone|ad|od)/.test(navigator.userAgent) ? 120 : 300, VIRT_OVER = 12;   // на телефоне в DOM держим только видимые строки уже от 120 песен
 let virtCur = null;   // активный виртуальный список: «выбрать всё» берёт id оттуда, а не из DOM
 function listEl(list) {
   const ids = list.map(t => t.id), box = h('div', 'list'); box.setAttribute('role', 'list'); box.tabIndex = 0;
@@ -6067,6 +6092,7 @@ async function specStart(id, blob) {
   const tok = ++specTok; spec = null;
   if (!FX.an || actx || !blob) return;
   if (IOS) { const tt = byId(id); if (tt && tt.duration > 420) return; }   // iPhone: не декодируем длинные треки целиком
+  if (IOS && !fullOpen) return;   // iPhone: целиком декодировать трек и считать БПФ нужно только для картинки в большом плеере; при смене трека это сильно тормозило (досчитаем при открытии плеера)
   try {
     const ab = await blob.arrayBuffer(); if (tok !== specTok) return;
     const OAC = window.OfflineAudioContext || window.webkitOfflineAudioContext; if (!OAC) return;
@@ -6362,6 +6388,7 @@ function openFull(v) {
   fullOpen = v; fullEl.classList.toggle('open', v);
   if (!v) { PARTS.length = 0; partsDirty = true; pcx.clearRect(0, 0, pcv.width, pcv.height); }
   if (v && !raf) { sizeViz(); lastTs = 0; raf = requestAnimationFrame(loop); }
+  if (v && IOS && !spec && curId != null) specFor(curId).catch(logErr);   // на iPhone спектр считается только при открытом плеере
 }
 const rib = $('#rib'), rcx = rib.getContext('2d'); let ribPh = 0, ribOn = false;
 function sizeViz() { const d = Math.min(devicePixelRatio || 1, 2); cvs.width = cvs.clientWidth * d; cvs.height = cvs.clientHeight * d; sizeParts(d); }
@@ -8971,7 +8998,7 @@ async function resumeLast() {
 })();
 })();
 </script>
-<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 21' };</script>
+<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 22' };</script>
 <script>if ('serviceWorker' in navigator && location.protocol.startsWith('http')) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));</script>
 </body>
 </html>

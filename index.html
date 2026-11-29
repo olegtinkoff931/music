@@ -5345,7 +5345,7 @@ function render(anim) {
   const sel = h('select', 'pill');
   [['added', _t('По добавлению')], ['title', _t('По названию')], ['artist', _t('По исполнителю')], ['album', _t('По альбому')], ['rating', _t('По рейтингу')], ['year', _t('По году')]].forEach(([v, l]) => { const o = h('option', null, l); o.value = v; sel.append(o); });
   sel.value = sortKey; sel.onchange = () => { sortKey = sel.value; save(); render(false); };
-  c.append(pageHead(SM ? SM.name : isFav ? _t('Любимое') : _t('Песни'), pl(base.length, ['песня', 'песни', 'песен']), ...(SM ? [] : [sel]),
+  c.append(pageHead(SM ? SM.name : isFav ? _t('Любимое') : _t('Песни'), pl(base.length, ['песня', 'песни', 'песен']) + ' · v' + window.__APP_VERSION.b.replace('iPhone ', ''), ...(SM ? [] : [sel]),
     ...(nav.view === 'mix' ? [pill(_t('Обновить'), 'shuffle', '', () => { refreshMix(); render(false); })] : []),
     pill(_t('Перемешать'), 'shuffle', '', () => playAll(base, true)), pill(_t('Слушать'), 'play', 'accent', () => playAll(base, false))));
   if (!base.length) { c.append(h('div', 'psub', isFav ? _t('Нажмите ♡ у песни, чтобы добавить её сюда') : (SM ? SM.empty : _t('Ничего не найдено')))); return; }
@@ -9024,7 +9024,7 @@ async function resumeLast() {
 })();
 })();
 </script>
-<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 25' };</script>
-<script>if ('serviceWorker' in navigator && location.protocol.startsWith('http')) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));</script>
+<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 26' };</script>
+<script>if ('serviceWorker' in navigator && location.protocol.startsWith('http')) { const had = !!navigator.serviceWorker.controller; let rl = 0; navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !rl) { rl = 1; location.reload(); } }); addEventListener('load', () => navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {})); }</script>
 </body>
 </html>

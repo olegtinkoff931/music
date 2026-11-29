@@ -3596,7 +3596,7 @@ function rowEl(t, ids) {
 }
 // Длинные списки (от 300 треков) рисуются «окном»: в DOM только видимые строки и запас по 12 сверху и снизу.
 // Остальное место занимают распорки, поэтому полоса прокрутки ведёт себя как у полного списка.
-const VIRT_MIN = /iP(hone|ad|od)/.test(navigator.userAgent) ? 600 : 300, VIRT_OVER = 12;   // на телефоне в DOM держим только видимые строки уже от 120 песен
+const VIRT_MIN = /iP(hone|ad|od)/.test(navigator.userAgent) ? 5000 : 300, VIRT_OVER = 12;   // на телефоне в DOM держим только видимые строки уже от 120 песен
 let virtCur = null;   // активный виртуальный список: «выбрать всё» берёт id оттуда, а не из DOM
 function listEl(list) {
   const ids = list.map(t => t.id), box = h('div', 'list'); box.setAttribute('role', 'list'); box.tabIndex = 0;
@@ -9024,7 +9024,7 @@ async function resumeLast() {
 })();
 })();
 </script>
-<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 24' };</script>
+<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 25' };</script>
 <script>if ('serviceWorker' in navigator && location.protocol.startsWith('http')) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));</script>
 </body>
 </html>

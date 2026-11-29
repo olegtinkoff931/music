@@ -2555,7 +2555,8 @@ const metaSet = (k, v) => db ? tx(['meta'], 'readwrite', x => x.objectStore('met
 function tx(stores, mode, fn) {
   return new Promise((res, rej) => {
     const t = db.transaction(stores, mode); const r = fn(t);
-    t.oncomplete = () => res(r && r.result); t.onerror = t.onabort = () => rej(t.error || new Error('transaction aborted'));
+    const fail = ev => rej((ev && ev.target && ev.target.error) || t.error || new Error('transaction aborted'));   // на onerror у транзакции error ещё пуст: настоящая причина — в ошибке самого запроса
+    t.oncomplete = () => res(r && r.result); t.onerror = t.onabort = fail;
   });
 }
 // Запись без полей, которые IndexedDB не умеет хранить (функции, DOM-узлы, промисы): остальное сохраняется как есть
@@ -2564,17 +2565,51 @@ function cloneableRec(o) {
   for (const k of Object.keys(o)) { try { structuredClone(o[k]); out[k] = o[k]; } catch (e) { logErr(e, 'saveMeta: field ' + k + ' is not storable'); } }
   return out;
 }
-// Запись трека. Если не вышло с первого раза, чиним две известные причины и пробуем ещё раз:
-// (1) соединение с базой закрылось (iOS закрывает его в фоне, а другая копия плеера просила обновить схему) → открываем заново;
-// (2) в записи оказалось поле, которое нельзя сохранить (DataCloneError) → записываем без него.
-async function saveMeta(t) {
+// Запасное хранилище для «любимого», оценок и счётчиков: маленькая запись в хранилище meta (id → поля).
+// Нужно, когда полную запись трека (с обложкой и текстом) база принять не может: тогда отметка всё равно переживёт перезапуск.
+const FLAGS_KEY = 'trackFlags';
+function saveFlags(t) {
+  return new Promise((res, rej) => {
+    const tr = db.transaction(['meta'], 'readwrite'), st = tr.objectStore('meta'), g = st.get(FLAGS_KEY);
+    g.onsuccess = () => {
+      const cur = g.result || {};
+      cur[t.id] = { fav: !!t.fav, fu: t.fu || 0, rating: t.rating || 0, ru: t.ru || 0, plays: t.plays || 0, secs: t.secs || 0, last: t.last || 0 };
+      st.put(cur, FLAGS_KEY);
+    };
+    tr.oncomplete = () => res();
+    tr.onerror = tr.onabort = ev => rej((ev && ev.target && ev.target.error) || tr.error || new Error('flags aborted'));
+  });
+}
+// Накладывает запасные отметки на загруженные треки: побеждает более свежая правка (fu — любимое, ru — оценка)
+function applyFlags(list, fl) {
+  if (!fl) return 0; let n = 0;
+  for (const t of list) {
+    const f = fl[t.id]; if (!f) continue;
+    if ((f.fu || 0) > (t.fu || 0)) { t.fav = !!f.fav; t.fu = f.fu; n++; }
+    if ((f.ru || 0) > (t.ru || 0)) { if (f.rating) t.rating = f.rating; else delete t.rating; t.ru = f.ru; n++; }
+    if ((f.plays || 0) > (t.plays || 0)) t.plays = f.plays;
+    if ((f.secs || 0) > (t.secs || 0)) t.secs = f.secs;
+    if ((f.last || 0) > (t.last || 0)) t.last = f.last;
+  }
+  return n;
+}
+// Запись трека. Если не вышло с первого раза, чиним известные причины и пробуем ещё раз:
+// (1) соединение с базой закрылось (другая копия плеера просила обновить схему — см. onversionchange) → открываем заново;
+// (2) в записи оказалось поле, которое нельзя сохранить (DataCloneError) → записываем без него;
+// (3) база не принимает именно эту запись (обложка, большой текст) — для «любимого», оценок и счётчиков (soft) пишем их отдельно.
+async function saveMeta(t, soft) {
   const { coverUrl, tint, pal, _du, gone, ...rest } = t;
   const put = r => tx(['tracks'], 'readwrite', x => x.objectStore('tracks').put(r));
   try { return await put(rest); }
   catch (e) {
     logErr(e, 'saveMeta');
     if (!(e && e.name === 'DataCloneError')) { try { db = await openDB(); } catch (e2) { logErr(e2); } }
-    return put(cloneableRec(rest));
+    try { return await put(cloneableRec(rest)); }
+    catch (e3) {
+      if (!soft) throw e3;
+      logErr(e3, 'saveMeta: record rejected, saving flags separately');
+      return saveFlags(t);
+    }
   }
 }
 
@@ -3115,6 +3150,7 @@ async function loadLibrary() {
   const all = await tx(['tracks'], 'readonly', t => t.objectStore('tracks').getAll());
   const dead = all.filter(t => t.trash);   // удалённые, которые ждали в истории отмены, когда приложение закрыли — теперь стираем окончательно
   tracks = all.filter(t => !t.trash).map(t => { if (t.cover) t.coverUrl = URL.createObjectURL(t.cover); return t; });
+  try { applyFlags(tracks, await metaGet(FLAGS_KEY)); } catch (e) { logErr(e); }
   render(true);
   refreshCovers();
   if (dead.length) purgeTracks(dead);
@@ -5286,7 +5322,7 @@ async function toggleFav(t) {
   if (t.stream) { toast(_t('Сначала скачайте трек в медиатеку'), 2200); return; }
   const was = !!t.fav, wasFu = t.fu, mine = t.fu = Date.now(); t.fav = !was;
   paintFavs(); favFx(t);   // сердечко и счётчик меняются сразу, не дожидаясь записи в базу
-  try { await saveMeta(t); }
+  try { await saveMeta(t, true); }
   catch (e) {   // не записалось — возвращаем как было, а не показываем снятое сердечко, которое после перезапуска вернётся
     logErr(e); if (t.fu === mine) { t.fav = was; t.fu = wasFu; paintFavs(); toast(_t('Не удалось сохранить') + (e && e.name ? ' (' + e.name + ')' : '')); }
   }
@@ -5317,7 +5353,7 @@ async function setRatings(list, v) {
   v = smRating(v); const ts = list.filter(t => !t.stream);
   if (!ts.length) { toast(_t('Оценить можно песни из медиатеки'), 2200); return; }
   const now = Date.now();
-  for (const t of ts) { if (v) t.rating = v; else delete t.rating; t.ru = now; try { await saveMeta(t); } catch (e) { logErr(e); } }
+  for (const t of ts) { if (v) t.rating = v; else delete t.rating; t.ru = now; try { await saveMeta(t, true); } catch (e) { logErr(e); } }
   render(false); paintFavs();
   const what = ts.length > 1 ? pl(ts.length, ['песня', 'песни', 'песен']) : ts[0].title;
   toast(v ? `${'\u2605'.repeat(v)} · ${what}` : _t('Оценка снята · {what}', { what }), 1800);
@@ -5412,7 +5448,7 @@ function toggleSel(id, range) {
 async function bulkFav(list) {
   if (!list.length) return; const on = !list.every(t => t.fav);
   for (const t of list) { t.fav = on; t.fu = Date.now(); } paintFavs();
-  let bad = 0; for (const t of list) { try { await saveMeta(t); } catch (e) { logErr(e); bad++; } }
+  let bad = 0; for (const t of list) { try { await saveMeta(t, true); } catch (e) { logErr(e); bad++; } }
   if (bad) toast(_t('Не удалось сохранить'), 2200);
   paintFavs();
   toast(on ? _t('В любимом: +{length}', { length: list.length }) : _t('Убрано из любимого: {length}', { length: list.length }), 1600);
@@ -5656,7 +5692,7 @@ async function play(id, ids, fromHist, keep) {
   if (!t.stream && blob) specStart(id, blob);
   else if (src) { specTok++; spec = null; trackBlob(id).then(b => { if (b && id === curId) specStart(id, b); }).catch(logErr); }
   else { specTok++; spec = null; }
-  if (!t.stream && !PRIV.on) { t.plays = (t.plays || 0) + 1; t.last = Date.now(); saveMeta(t).catch(logErr); }
+  if (!t.stream && !PRIV.on) { t.plays = (t.plays || 0) + 1; t.last = Date.now(); saveMeta(t, true).catch(logErr); }
   if (!xf && el.paused && fadeN && actx) { const n = actx.currentTime; clearTimeout(fadeT); pausing = false; fadeN.gain.cancelScheduledValues(n); fadeN.gain.setValueAtTime(0, n); fadeN.gain.linearRampToValueAtTime(1, n + .15); }   // мягкий старт трека
   try { await el.play(); audioUnlocked = true; }
   catch (e) {
@@ -5838,7 +5874,7 @@ function gapStart() {   // переключение на заранее загр
   if (!t.stream && pre.blob) specStart(id, pre.blob);
   else if (pre.src) { specTok++; spec = null; trackBlob(id).then(b => { if (b && id === curId) specStart(id, b); }).catch(logErr); }
   else { specTok++; spec = null; }
-  if (!t.stream && !PRIV.on) { t.plays = (t.plays || 0) + 1; t.last = Date.now(); saveMeta(t).catch(logErr); }
+  if (!t.stream && !PRIV.on) { t.plays = (t.plays || 0) + 1; t.last = Date.now(); saveMeta(t, true).catch(logErr); }
   updateNow(); markCurrent();
   setMediaMeta(t);
 }
@@ -7296,7 +7332,7 @@ const PS = (() => {
       for (const [k, e] of Object.entries(r.fav || {})) { if (bad(k) || !Array.isArray(e)) continue; const u = num(e[1]), c = s.fav[k]; if (!c || u > c[1]) { s.fav[k] = [e[0] ? 1 : 0, u]; touched.push(k); } }
       for (const k of touched) {
         const [v, u] = s.fav[k], t = m.get(k);
-        if (t) { if (!!t.fav !== !!v) { t.fav = !!v; t.fu = u; out.fav++; try { await saveMeta(t); } catch (e) { lg(e); } } }
+        if (t) { if (!!t.fav !== !!v) { t.fav = !!v; t.fu = u; out.fav++; try { await saveMeta(t, true); } catch (e) { lg(e); } } }
         else if (v || pend[k]) { const p = pend[k] || (pend[k] = {}); if (!!p.fav !== !!v) { p.fav = !!v; out.fav++; } }
       }
       // оценки: побеждает более свежая правка
@@ -7304,7 +7340,7 @@ const PS = (() => {
       for (const [k, e] of Object.entries(r.rat || {})) { if (bad(k) || !Array.isArray(e)) continue; const u = num(e[1]), c = s.rat[k]; if (!c || u > c[1]) { s.rat[k] = [smRating(e[0]), u]; rtouched.push(k); } }
       for (const k of rtouched) {
         const [v, u] = s.rat[k], t = m.get(k);
-        if (t) { if (smRating(t.rating) !== v) { if (v) t.rating = v; else delete t.rating; t.ru = u; out.rat++; try { await saveMeta(t); } catch (e) { lg(e); } } }
+        if (t) { if (smRating(t.rating) !== v) { if (v) t.rating = v; else delete t.rating; t.ru = u; out.rat++; try { await saveMeta(t, true); } catch (e) { lg(e); } } }
         else if (v || pend[k]) { const p = pend[k] || (pend[k] = {}); if ((p.rt || 0) !== v) { p.rt = v; out.rat++; } }
       }
       // прослушивания и время: к своим добавляется только прирост у остальных
@@ -8756,13 +8792,13 @@ function tick(e) {
   const a = e.target; if (a !== audio || a.paused || a.src === WAV) { lastCT = null; return; }
   const c = a.currentTime, d = lastCT == null ? 0 : c - lastCT; lastCT = c; if (d <= 0 || d > 1.5 || PRIV.on) return;
   const t = byId(curId);
-  if (secTrack && secTrack !== t && tracks.includes(secTrack)) saveMeta(secTrack).catch(logErr);
+  if (secTrack && secTrack !== t && tracks.includes(secTrack)) saveMeta(secTrack, true).catch(logErr);
   secTrack = t && !t.stream ? t : null; if (secTrack) secTrack.secs = (secTrack.secs || 0) + d;
   const k = dayKey(); statDays[k] = (statDays[k] || 0) + d; secDirty += d; metaDirty = true;
 }
 function flushStats(heavy) {
   if (secDirty) { secDirty = 0; saveDays(); }
-  if (heavy !== false && metaDirty) { metaDirty = false; if (secTrack && tracks.includes(secTrack)) saveMeta(secTrack).catch(logErr); }
+  if (heavy !== false && metaDirty) { metaDirty = false; if (secTrack && tracks.includes(secTrack)) saveMeta(secTrack, true).catch(logErr); }
 }
 [audA, audB].forEach(a => { a.addEventListener('timeupdate', tick); a.addEventListener('seeking', () => { lastCT = null; }); a.addEventListener('loadstart', () => { lastCT = null; }); a.addEventListener('pause', flushStats); });
 setInterval(() => flushStats(false), 20000);   // по таймеру только лёгкая запись; тяжёлая (с обложкой) — при паузе, смене трека и выходе addEventListener('pagehide', flushStats);
@@ -8935,7 +8971,7 @@ async function resumeLast() {
 })();
 })();
 </script>
-<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 19' };</script>
+<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 20' };</script>
 <script>if ('serviceWorker' in navigator && location.protocol.startsWith('http')) addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));</script>
 </body>
 </html>

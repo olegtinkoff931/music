@@ -4646,22 +4646,81 @@ function afterMetaChange(t) {   // тексты песен ищутся зано
 }
 // ---------- поиск обложки в интернете (iTunes + Deezer, запросы идут через приложение) ----------
 const NET_VIA_APP = !!(window.webkit && webkit.messageHandlers && webkit.messageHandlers.np);   // в Mac-приложении запросы идут через него, в браузере и на телефоне — напрямую
-const netGet = async (url, blob) => { const r = await fetch(NET_VIA_APP ? '_net?u=' + encodeURIComponent(url) : url); if (!r.ok) throw new Error('net ' + r.status); return blob ? r.blob() : r.json(); };
+// Браузер (телефон) не может читать ответы iTunes/Deezer обычным fetch: у Deezer нет CORS, у картинок он тоже не везде.
+// Поэтому поиск идёт через JSONP (он CORS не касается), а саму картинку пробуем: напрямую → через <img>+canvas → через CORS-прокси.
+let jsonpSeq = 0;
+const jsonp = (url, param = 'callback', ms = 12000) => new Promise((res, rej) => {
+  const name = '__cvj' + (++jsonpSeq) + '_' + Date.now().toString(36), sc = document.createElement('script');
+  let done = false;
+  const fin = (ok, v) => { if (done) return; done = true; clearTimeout(tm); try { delete window[name]; } catch (e) { window[name] = undefined; } sc.remove(); ok ? res(v) : rej(v); };
+  const tm = setTimeout(() => fin(false, new Error('jsonp timeout')), ms);
+  window[name] = d => fin(true, d);
+  sc.onerror = () => fin(false, new Error('jsonp error'));
+  sc.referrerPolicy = 'no-referrer'; sc.async = true;
+  sc.src = url + (url.includes('?') ? '&' : '?') + param + '=' + name;
+  document.head.append(sc);
+});
+const fetchT = (url, ms = 12000) => { const ac = new AbortController(), tm = setTimeout(() => ac.abort(), ms); return fetch(url, { signal: ac.signal, referrerPolicy: 'no-referrer' }).finally(() => clearTimeout(tm)); };
+async function jsonGet(url, kind) {   // kind: 'itunes' | 'deezer'
+  if (NET_VIA_APP) { const r = await fetch('_net?u=' + encodeURIComponent(url)); if (!r.ok) throw new Error('net ' + r.status); return r.json(); }
+  try { return await jsonp(kind === 'deezer' ? url + '&output=jsonp' : url); }
+  catch (e) { const r = await fetchT(url); if (!r.ok) throw new Error('net ' + r.status); return r.json(); }   // вдруг JSONP заблокирован — пробуем обычный fetch
+}
+function imgToBlob(url) {   // картинка через <img crossorigin> → canvas (работает, если у сервера картинок есть CORS)
+  return new Promise((res, rej) => {
+    const im = new Image(); im.crossOrigin = 'anonymous'; im.referrerPolicy = 'no-referrer';
+    const tm = setTimeout(() => rej(new Error('img timeout')), 15000);
+    im.onload = () => { clearTimeout(tm); try { const c = document.createElement('canvas'); c.width = im.naturalWidth; c.height = im.naturalHeight; c.getContext('2d').drawImage(im, 0, 0); c.toBlob(b => b ? res(b) : rej(new Error('toBlob')), 'image/jpeg', .92); } catch (e) { rej(e); } };
+    im.onerror = () => { clearTimeout(tm); rej(new Error('img error')); };
+    im.src = url;
+  });
+}
+const imgOkBlob = b => b && b.size > 500 && (!b.type || /^image\//.test(b.type));
+async function netGet(url, blob) {
+  if (!blob) return jsonGet(url, /deezer\.com/.test(url) ? 'deezer' : 'itunes');
+  if (NET_VIA_APP) { const r = await fetch('_net?u=' + encodeURIComponent(url)); if (!r.ok) throw new Error('net ' + r.status); return r.blob(); }
+  const tries = [
+    async () => { const r = await fetchT(url, 15000); if (!r.ok) throw new Error('net ' + r.status); return r.blob(); },
+    () => imgToBlob(url),
+    async () => { const r = await fetchT('https://images.weserv.nl/?url=' + encodeURIComponent(url.replace(/^https?:\/\//, '')) + '&output=jpg&q=90', 20000); if (!r.ok) throw new Error('net ' + r.status); return r.blob(); },
+    () => imgToBlob('https://images.weserv.nl/?url=' + encodeURIComponent(url.replace(/^https?:\/\//, '')) + '&output=jpg&q=90')
+  ];
+  let last;
+  for (const f of tries) { try { const b = await f(); if (imgOkBlob(b)) return b; } catch (e) { last = e; } }
+  throw last || new Error('img');
+}
 const coverQuery = (artist, title) => `${artist || ''} ${title || ''}`.replace(/[\(\[\{][^\)\]\}]*[\)\]\}]/g, ' ').replace(/\s+/g, ' ').trim();
-async function findCovers(q) {
-  const out = [], seenU = new Set(), enc = encodeURIComponent(q);
+// упрощённые запросы на случай, когда по полному ничего нет: без feat., без хвостов вроде «- Remastered», без знаков, только первые слова
+const coverQueryAlts = q => {
+  const base = q.replace(/\s+(feat\.?|ft\.?|featuring|при уч\.?|&|x|vs\.?)\s+.*$/i, ' ').replace(/\s[-–—]\s.*$/, ' ').replace(/\s+/g, ' ').trim();
+  const plain = q.replace(/[^\p{L}\p{N}\s]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  const words = plain.split(' ');
+  return [...new Set([plain, base, words.length > 4 ? words.slice(0, 4).join(' ') : '', words.length > 2 ? words.slice(0, 2).join(' ') : ''])].filter(x => x && x !== q);
+};
+async function findCoversOnce(q) {
+  const enc = encodeURIComponent(q), out = [], seenU = new Set();
   const add = (thumb, full, label) => { if (thumb && full && !seenU.has(full)) { seenU.add(full); out.push({ thumb, full, label }); } };
+  const itu = x => { const u = x.artworkUrl100; if (u) add(u.replace(/\d+x\d+bb/, '300x300bb'), u.replace(/\d+x\d+bb/, '800x800bb'), `${x.trackName || x.collectionName || ''} — ${x.artistName || ''}`); };
+  const dz = x => { const al = x.album || x; add(al.cover_medium, al.cover_xl || al.cover_big, `${x.title || ''} — ${(x.artist || {}).name || ''}`); };
   const jobs = [
-    netGet(`https://itunes.apple.com/search?media=music&entity=song&limit=15&country=RU&term=${enc}`).then(j => (j.results || []).forEach(x => {
-      const u = x.artworkUrl100; if (u) add(u.replace(/\d+x\d+bb/, '300x300bb'), u.replace(/\d+x\d+bb/, '800x800bb'), `${x.trackName || ''} — ${x.artistName || ''}`);
-    })),
-    netGet(`https://api.deezer.com/search?limit=15&q=${enc}`).then(j => (j.data || []).forEach(x => {
-      const al = x.album || {}; add(al.cover_medium, al.cover_xl || al.cover_big, `${x.title || ''} — ${(x.artist || {}).name || ''}`);
-    }))
+    jsonGet(`https://itunes.apple.com/search?media=music&entity=song&limit=15&country=RU&term=${enc}`, 'itunes').then(j => (j.results || []).forEach(itu)),
+    jsonGet(`https://itunes.apple.com/search?media=music&entity=song&limit=15&country=US&term=${enc}`, 'itunes').then(j => (j.results || []).forEach(itu)),
+    jsonGet(`https://itunes.apple.com/search?media=music&entity=album&limit=10&country=RU&term=${enc}`, 'itunes').then(j => (j.results || []).forEach(itu)),
+    jsonGet(`https://api.deezer.com/search?limit=15&q=${enc}`, 'deezer').then(j => (j.data || []).forEach(dz)),
+    jsonGet(`https://api.deezer.com/search/album?limit=10&q=${enc}`, 'deezer').then(j => (j.data || []).forEach(x => add(x.cover_medium, x.cover_xl || x.cover_big, `${x.title || ''} — ${(x.artist || {}).name || ''}`)))
   ];
   const res = await Promise.allSettled(jobs);
-  if (!out.length && res.every(r => r.status === 'rejected')) throw new Error('offline');
-  return out.slice(0, 18);
+  return { out, failed: res.every(r => r.status === 'rejected') };
+}
+async function findCovers(q) {
+  let r = await findCoversOnce(q), allFailed = r.failed, out = r.out;
+  if (!out.length && !allFailed) {
+    for (const alt of coverQueryAlts(q).slice(0, 3)) {
+      const r2 = await findCoversOnce(alt); out = r2.out; if (out.length) break;
+    }
+  }
+  if (!out.length && allFailed) throw new Error('offline');
+  return out.slice(0, 24);
 }
 function coverSearch(q0, onPick) {
   modal((c, close) => {
@@ -9024,7 +9083,7 @@ async function resumeLast() {
 })();
 })();
 </script>
-<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 26' };</script>
+<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 27' };</script>
 <script>if ('serviceWorker' in navigator && location.protocol.startsWith('http')) { const had = !!navigator.serviceWorker.controller; let rl = 0; navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !rl) { rl = 1; location.reload(); } }); addEventListener('load', () => navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {})); }</script>
 </body>
 </html>

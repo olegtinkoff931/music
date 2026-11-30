@@ -2096,6 +2096,8 @@ const I18N = { en: {
   'Код не подошёл. Скопируйте свежий код на втором устройстве.': 'The code didn’t work. Copy a fresh code on the other device.',
   'Вставить код': 'Paste Code',
   'Сверяю библиотеки…': 'Comparing libraries…',
+  'Второе устройство не прислало список треков. Закройте окно на нём и начните заново.': 'The other device did not send the track list. Close the window there and start again.',
+  'Второе устройство не смогло собрать список: {v}': 'The other device could not build the list: {v}',
   'Не удалось прочитать список. Обновите «Музыку» на втором устройстве.': 'Couldn’t read the list. Update “Music” on the other device.',
   'Не удалось сверить библиотеки.': 'Couldn’t compare the libraries.',
   'Всё уже на месте': 'Everything Is Already Here',
@@ -7576,7 +7578,8 @@ const SYNC = (() => {
   async function coverHash(t) {
     if (!t.cover) return '';
     if (chCache.has(t.cover)) return chCache.get(t.cover);
-    const u = new Uint8Array(await t.cover.arrayBuffer()), r = fnv(u).toString(36) + '.' + u.length.toString(36);
+    let ab; try { ab = await t.cover.arrayBuffer(); } catch (e) { logErr(e, 'sync cover'); return ''; }
+    const u = new Uint8Array(ab), r = fnv(u).toString(36) + '.' + u.length.toString(36);
     chCache.set(t.cover, r); return r;
   }
   async function describe(t) {
@@ -7633,7 +7636,7 @@ const SYNC = (() => {
     dc.onmessage = async e => {
       if (typeof e.data !== 'string') return;
       let m; try { m = JSON.parse(e.data); } catch (x) { return; }
-      if (m.t === 'list') { try { await sendList(); } catch (x) {} }
+      if (m.t === 'list') { try { await sendList(); } catch (x) { logErr(x, 'sync list'); try { send(dc, { t: 'listerr', msg: String((x && x.message) || x).slice(0, 120) }); } catch (y) {} } }
       else if (m.t === 'get') { onState({ sending: m.id, ...info(m.id) }); try { await sendFile(m.id); } catch (x) { try { send(dc, { t: 'err', id: m.id }); } catch (y) {} } }
       else if (m.t === 'cancel') token++;
     };
@@ -7891,13 +7894,14 @@ const SYNC = (() => {
       const hasV = async vk => { try { return (await tx(['blobs'], 'readonly', x => x.objectStore('blobs').count('v:' + vk))) > 0; } catch (e) { return false; } };
       const onList = e => {
         if (typeof e.data !== 'string') return; let m; try { m = JSON.parse(e.data); } catch (x) { return; }
+        if (m.t === 'listerr') { dc.removeEventListener('message', onList); gotList = true; logErr(new Error('sync: ' + (m.msg || 'listerr')), 'sync'); body.replaceChildren(); fail(_t('Второе устройство не смогло собрать список: {v}', { v: m.msg || '?' })); return; }
         if (m.t !== 'list') return;
         if (!gl.sid) { gl.sid = m.sid; gl.n = m.n; }
         if (m.sid !== gl.sid || gl.parts[m.k] != null) return;
         gl.parts[m.k] = m.s; if (++gl.cnt < gl.n) return;
         dc.removeEventListener('message', onList); gotList = true;
         let d; try { d = JSON.parse(gl.parts.join('')); } catch (x) { fail(_t('Не удалось прочитать список. Обновите «Музыку» на втором устройстве.')); return; }
-        plan(d).catch(() => fail(_t('Не удалось сверить библиотеки.')));
+        plan(d).catch(e => { logErr(e, 'sync plan'); fail(_t('Не удалось сверить библиотеки.')); });
       };
       async function plan(d) {
         const items = d.items || [], v2 = d.v >= 2, vids = d.vids || {};
@@ -8009,7 +8013,11 @@ const SYNC = (() => {
       };
       let gotList = false, tries = 0; dc.addEventListener('message', onList);
       send(dc, { t: 'list' });
-      const retry = setInterval(() => { if (gotList || closed || !dc || dc.readyState !== 'open' || ++tries > 8) { clearInterval(retry); return; } try { send(dc, { t: 'list' }); } catch (e) { logErr(e); } }, 1500);
+      const retry = setInterval(() => {
+        if (gotList || closed || !dc || dc.readyState !== 'open') { clearInterval(retry); return; }
+        if (++tries > 40) { clearInterval(retry); dc.removeEventListener('message', onList); logErr(new Error('sync: list not received in 60s'), 'sync'); body.replaceChildren(); fail(_t('Второе устройство не прислало список треков. Закройте окно на нём и начните заново.')); return; }
+        try { send(dc, { t: 'list' }); } catch (e) { logErr(e); }
+      }, 1500);
     }
     host ? (link ? hostStart() : pickStart()) : clientStart();
   }
@@ -9100,7 +9108,7 @@ async function resumeLast() {
 })();
 })();
 </script>
-<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 28' };</script>
+<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 29' };</script>
 <script>if ('serviceWorker' in navigator && location.protocol.startsWith('http')) { /* без перезагрузки страницы при смене воркера: location.reload() в приложении с домашнего экрана iOS оставляет окно короче экрана (чёрная полоса снизу) до перезапуска. Сама страница и так приходит из сети свежей. */ addEventListener('load', () => navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {})); }</script>
 </body>
 </html>

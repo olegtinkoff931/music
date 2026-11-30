@@ -7207,6 +7207,9 @@ function fitViewport() {
 const refit = () => { _healN = 0; fitViewport(); setTimeout(fitViewport, 300); setTimeout(fitViewport, 1000); };
 fitViewport(); addEventListener('resize', fitViewport); addEventListener('orientationchange', () => setTimeout(fitViewport, 300));
 addEventListener('pageshow', refit); addEventListener('focus', refit);
+// если окно всё ещё короче экрана — первое касание (не чаще раза в 4 с) тоже «встряхивает» вёрстку
+let _touchHeal = 0;
+addEventListener('touchstart', () => { if (document.documentElement.classList.contains('gap') && Date.now() - _touchHeal > 4000) { _touchHeal = Date.now(); _healN = 0; healViewport(); } }, { passive: true });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refit(); });
 if (window.visualViewport) visualViewport.addEventListener('resize', fitViewport);
 addEventListener('contextmenu', e => { if (!e.target.closest('input,textarea,.ctx')) e.preventDefault(); });
@@ -7898,8 +7901,17 @@ const SYNC = (() => {
       };
       async function plan(d) {
         const items = d.items || [], v2 = d.v >= 2, vids = d.vids || {};
-        const have = new Map(tracks.map(t => [keyOf(t), t])), miss = [], upd = [];
-        for (const i of items) { const t = have.get(keyOf(i)); if (!t) miss.push(i); else if (v2 && t.msig !== i.sig) upd.push({ i, t }); }
+        const have = new Map(), byName = new Map(), miss = [], upd = [], claimed = new Set(), later = [];
+        for (const t of tracks) { have.set(keyOf(t), t); if (t.ssz) have.set(t.name + '|' + t.ssz, t); const a = byName.get(t.name); if (a) a.push(t); else byName.set(t.name, [t]); }
+        // 1) точное совпадение: имя + размер (или размер, который объявлял сам Mac)
+        for (const i of items) { const t = have.get(keyOf(i)); if (!t || claimed.has(t)) { later.push(i); continue; } claimed.add(t); if (v2 && t.msig !== i.sig) upd.push({ i, t }); }
+        // 2) Mac дописал теги в сам файл — размер стал другим, а список хранит старый. Тот же файл узнаём по имени и длительности:
+        //    его не качаем заново, а только подтягиваем названия, обложки и видео
+        for (const i of later) {
+          const t = (byName.get(i.name) || []).find(x => !claimed.has(x) && !x.stream && (!i.duration || !x.duration || Math.abs(x.duration - i.duration) < 1.5));
+          if (!t) { miss.push(i); continue; }
+          claimed.add(t); if (v2) upd.push({ i, t });
+        }
         // сколько ещё надо скачать кроме самих треков: обложки и видео
         let total = miss.reduce((s, i) => s + (i.size || 0), 0); const seenV = new Set();
         for (const { i, t } of [...miss.map(i => ({ i })), ...upd]) {
@@ -7960,6 +7972,7 @@ const SYNC = (() => {
             }
             if (vid !== undefined) { if (vid) { t.vid = vid; t.mvid = vid; } else { delete t.vid; delete t.mvid; } }
             if (complete) t.msig = i.sig; else delete t.msig;   // не всё скачалось — в следующий раз попробуем ещё раз
+            if (i.size !== t.size) t.ssz = i.size; else delete t.ssz;   // размер, под которым трек значится на раздающем устройстве
             await saveMeta(t); syncPlItems(t);
             if (oldV !== t.vid) gcLoops([oldV]);
             if (changed || cover !== undefined) afterMetaChange(t);
@@ -7971,12 +7984,16 @@ const SYNC = (() => {
             try {
               if (!t) {
                 const { parts, type } = await fetchFile(dc, i.id, onB, cancelRef);
-                await importFiles([new File(parts, i.name, { type: type || 'audio/mpeg' })], true);
-                t = tracks.find(x => x.name === i.name && x.size === i.size); if (!t) throw new Error('import'); isNew = true; ok++;
+                const fl = new File(parts, i.name, { type: type || 'audio/mpeg' });
+                await importFiles([fl], true);
+                // размер пришедшего файла может отличаться от объявленного в списке (теги дописаны в файл): ищем по настоящему
+                t = tracks.find(x => x.name === i.name && x.size === fl.size); if (!t) throw new Error('import: ' + i.name);
+                if (t.size !== i.size) { t.ssz = i.size; if (!v2) await saveMeta(t); }
+                isNew = true; ok++;
               } else upn++;
               if (v2) await pullMeta(i, t, isNew);
             } catch (err) {
-              if (closed || stopped) break; bad++;
+              if (closed || stopped) break; bad++; logErr(err, 'sync: ' + (i.name || ''));
               if (dc.readyState !== 'open') { busy = false; badge.classList.remove('ok'); say(_t('Соединение оборвалось. Нажмите «Начать заново»: уже скачанное повторно не загрузится.'), 'err'); actions(retryBtn()); render(false); return; }
             }
           }
@@ -9083,7 +9100,7 @@ async function resumeLast() {
 })();
 })();
 </script>
-<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 27' };</script>
-<script>if ('serviceWorker' in navigator && location.protocol.startsWith('http')) { const had = !!navigator.serviceWorker.controller; let rl = 0; navigator.serviceWorker.addEventListener('controllerchange', () => { if (had && !rl) { rl = 1; location.reload(); } }); addEventListener('load', () => navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {})); }</script>
+<script>window.__APP_VERSION = { v: '1.33.0', b: 'iPhone 28' };</script>
+<script>if ('serviceWorker' in navigator && location.protocol.startsWith('http')) { /* без перезагрузки страницы при смене воркера: location.reload() в приложении с домашнего экрана iOS оставляет окно короче экрана (чёрная полоса снизу) до перезапуска. Сама страница и так приходит из сети свежей. */ addEventListener('load', () => navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {})); }</script>
 </body>
 </html>
